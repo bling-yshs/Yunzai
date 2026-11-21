@@ -131,14 +131,41 @@ export class update extends plugin {
     return false
   }
 
+  /**
+   * 确认远程上游分支存在，再更新指定仓库。
+   * @param {string} [plugin] 插件目录名，留空时更新主程序。
+   * @returns {Promise<boolean>} 更新命令处理成功时返回 true，跳过或失败时返回 false。
+   */
   async runUpdate(plugin = "") {
+    const { remote, ref } = await this.getRemoteBranch(plugin)
+    let skipReason
+    if (!remote || remote === "." || !ref?.startsWith("refs/heads/")) {
+      skipReason = "当前分支未配置远程上游分支"
+    } else {
+      const { error, stdout } = await this.exec(
+        ["git", "ls-remote", "--heads", "--", remote, ref],
+        plugin,
+        { quiet: true },
+      )
+      if (error) skipReason = "无法查询远程分支"
+      else if (!stdout.split(/\r?\n/).some(line => line.endsWith(`\t${ref}`))) {
+        skipReason = `远程分支 ${remote}/${ref.slice("refs/heads/".length)} 不存在`
+      }
+    }
+    if (skipReason) {
+      const msg = `跳过更新 ${this.typeName}：${skipReason}`
+      logger.mark(`${this.e.logFnc} ${msg}`)
+      if (!this.quiet) await this.reply(msg)
+      return false
+    }
+
     let cm = "git pull"
     let type = "更新"
     if (!plugin) cm = `git checkout package.json pnpm-workspace.yaml && ${cm}`
 
     if (this.e.msg.includes("强制")) {
       type = "强制更新"
-      cm = `git reset --hard ${await this.getRemoteBranch(true, plugin)} && git pull --rebase`
+      cm = "git reset --hard @{upstream} && git pull --rebase"
     }
     this.oldCommitId = await this.getCommitId(plugin)
 
@@ -173,20 +200,28 @@ export class update extends plugin {
     return (await this.exec('git log -1 --pretty=%cd --date=format:"%F %T"', ...args)).stdout
   }
 
-  async getBranch(...args) {
-    return (await this.exec("git branch --show-current", ...args)).stdout
-  }
+  /**
+   * 读取当前本地分支配置的上游远程名称和分支引用。
+   * @param {string} [plugin] 插件目录名，留空时读取主程序仓库。
+   * @returns {Promise<{remote?: string, ref?: string}>} 上游信息，未配置时对应字段为空。
+   */
+  async getRemoteBranch(plugin) {
+    const { stdout: branch } = await this.exec("git branch --show-current", plugin, { quiet: true })
+    if (!branch) return {}
 
-  async getRemote(branch, ...args) {
-    return (await this.exec(`git config branch.${branch}.remote`, ...args)).stdout
-  }
-
-  async getRemoteBranch(string, ...args) {
-    const branch = await this.getBranch(...args)
-    if (!branch && string) return ""
-    const remote = await this.getRemote(branch, ...args)
-    if (!remote && string) return ""
-    return string ? `${remote}/${branch}` : { remote, branch }
+    const { stdout } = await this.exec(
+      [
+        "git",
+        "for-each-ref",
+        "--format=%(upstream:remotename)%09%(upstream:remoteref)",
+        "--",
+        `refs/heads/${branch}`,
+      ],
+      plugin,
+      { quiet: true },
+    )
+    const [remote, ref] = stdout.split("\t")
+    return { remote, ref }
   }
 
   async getRemoteUrl(branch, hide, ...args) {
@@ -256,6 +291,11 @@ export class update extends plugin {
     new Restart(this.e).restart()
   }
 
+  /**
+   * 生成指定仓库的更新日志和上游仓库地址。
+   * @param {string} [plugin] 插件目录名，留空时读取主程序仓库。
+   * @returns {Promise<object | void>} 更新日志消息，或没有可展示的提交时的空值。
+   */
   async getLog(plugin = "") {
     let cm = await this.exec('git log -100 --pretty="%h||[%cd] %s" --date=format:"%F %T"', plugin)
     if (cm.error) return this.reply(cm.error.message)
@@ -274,7 +314,7 @@ export class update extends plugin {
 
     const msg = [`${plugin || "TRSS-Yunzai"} 更新日志，共${log.length}条`, log.join("\n\n")]
     const end = await this.getRemoteUrl(
-      (await this.getRemoteBranch(false, plugin)).remote,
+      (await this.getRemoteBranch(plugin)).remote,
       true,
       plugin,
     )
