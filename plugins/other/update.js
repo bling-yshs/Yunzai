@@ -184,7 +184,7 @@ export class update extends plugin {
     } else {
       this.isUp = true
       if (/package\.json/.test(ret.stdout)) this.isPkgUp = true
-      await this.reply(`${this.typeName} 更新成功\n更新时间：${time}`)
+      if (!this.quiet) await this.reply(`${this.typeName} 更新成功\n更新时间：${time}`)
       await this.reply(await this.getLog(plugin))
     }
 
