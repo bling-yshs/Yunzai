@@ -117,14 +117,9 @@ export class add extends plugin {
 
   checkAuth(member = this.e.member) {
     if (this.e.isMaster) return true
-    if (this.isGlobal) {
-      this.reply("暂无权限，只有主人才能操作")
-      return false
-    }
-
-    const groupCfg = cfg.getGroup(this.e.self_id, this.group_id)
-    if (groupCfg.addLimit == 2) {
-      this.reply("暂无权限，只有主人才能操作")
+    const groupCfg = this.isGlobal ? null : cfg.getGroup(this.e.self_id, this.group_id)
+    if (this.isGlobal || groupCfg.addLimit == 2) {
+      this.e.replyMasterDenied()
       return false
     }
     if (groupCfg.addPrivate != 1 && !this.e.isGroup) {
