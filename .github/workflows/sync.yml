@@ -117,21 +117,24 @@ jobs:
         if: steps.merge.outputs.needs_pi == 'true'
         timeout-minutes: 15
         env:
-          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          PI_BASE_URL: ${{ secrets.PI_BASE_URL }}
+          PI_MODEL_ID: ${{ secrets.PI_MODEL_ID }}
+          PI_API_KEY: ${{ secrets.PI_API_KEY }}
           PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-upstream
         run: |
           set -euo pipefail
-          : "${LLM_BASE_URL:?请配置 GitHub Secret LLM_BASE_URL}"
-          : "${LLM_API_KEY:?请配置 GitHub Secret LLM_API_KEY}"
+          : "${PI_BASE_URL:?请配置 GitHub Secret PI_BASE_URL}"
+          : "${PI_MODEL_ID:?请配置 GitHub Secret PI_MODEL_ID}"
+          : "${PI_API_KEY:?请配置 GitHub Secret PI_API_KEY}"
+          umask 077
           mkdir -p "$PI_CODING_AGENT_DIR"
-          jq -n --arg base_url "$LLM_BASE_URL" '{
+          jq -n '{
             providers: {
               "upstream-sync": {
-                baseUrl: $base_url,
+                baseUrl: env.PI_BASE_URL,
                 api: "openai-completions",
-                apiKey: "$LLM_API_KEY",
-                models: [{id: "deepseek", reasoning: false, input: ["text"]}]
+                apiKey: "$PI_API_KEY",
+                models: [{id: env.PI_MODEL_ID, reasoning: false, input: ["text"]}]
               }
             }
           }' > "$PI_CODING_AGENT_DIR/models.json"
@@ -150,7 +153,7 @@ jobs:
           timeout --signal=TERM --kill-after=30s 14m pi \
             --print --no-session --no-approve --no-extensions --no-mcp \
             --no-skills --no-prompt-templates --no-themes --no-context-files \
-            --provider upstream-sync --model deepseek \
+            --provider upstream-sync --model "$PI_MODEL_ID" \
             --tools read,bash,edit,write \
             "@$RUNNER_TEMP/upstream-merge-prompt.md"
 
@@ -188,7 +191,7 @@ jobs:
           git push origin "HEAD:refs/heads/$SYNC_BRANCH"
           cat > "$RUNNER_TEMP/upstream-pr.md" <<EOF
           ## 变更
-          合并上游提交 $UPSTREAM_SHA，使用 Pi（模型 deepseek）解决合并冲突，保留当前固定依赖声明。
+          合并上游提交 $UPSTREAM_SHA，使用 Pi 解决合并冲突，保留当前固定依赖声明。
 
           合并基于本仓库提交 $BASE_SHA，包含上游更新及冲突解决结果，请审核后合并。
 
