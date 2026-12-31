@@ -23,7 +23,7 @@ export class update extends plugin {
         },
         {
           reg: "^#全部(安?静)?(强制)?更新$",
-          fnc: "updateAll",
+          fnc: "update",
           permission: "master",
         },
       ],
@@ -66,7 +66,7 @@ export class update extends plugin {
     if (this.updateStopped) return Promise.resolve(false)
     const pending = (this.updateOperations ??= new Set())
     const operation = Promise.resolve()
-      .then(() => (this.updateStopped ? false : this.updateAll()))
+      .then(() => (this.updateStopped ? false : this.update()))
       .finally(() => {
         pending.delete(operation)
         if (reschedule) this.autoUpdate()
@@ -102,6 +102,10 @@ export class update extends plugin {
     if (this.updateRemaining !== null) this.autoUpdate(this.updateRemaining)
   }
 
+  /**
+   * 逐个更新选中的仓库，每轮结束后统一安装依赖并重启。
+   * @returns {Promise<boolean>} 接受更新请求时返回 true，权限不足、更新中或插件不存在时返回 false。
+   */
   async update() {
     if (!this.e.isMaster) return false
     if (uping) {
@@ -109,16 +113,33 @@ export class update extends plugin {
       return false
     }
 
-    /** 获取插件 */
-    const plugin = await this.getPlugin()
-    if (plugin === false) return false
-
     uping = true
-    await this.runUpdate(plugin)
-
-    if (this.isPkgUp) await this.updatePackage()
-    if (this.isUp) this.restart()
-    uping = false
+    this.isUp = false
+    this.isPkgUp = false
+    try {
+      const all = this.e.msg.startsWith("#全部")
+      const names = all ? ["", ...(await fs.readdir("plugins"))] : [undefined]
+      for (const name of names) {
+        this.typeName = "TRSS-Yunzai"
+        try {
+          const plugin = await this.getPlugin(name)
+          if (plugin === false) {
+            if (!all) return false
+            continue
+          }
+          await this.runUpdate(plugin)
+        } catch (error) {
+          const msg = `${this.typeName} 更新失败：${error.message}`
+          logger.error(`${this.e.logFnc} ${msg}`)
+          await this.reply(msg)
+        }
+      }
+      if (this.isPkgUp) await this.updatePackage()
+      if (this.isUp) this.restart()
+      return true
+    } finally {
+      uping = false
+    }
   }
 
   async getPlugin(plugin = this.e.msg.replace(/#(安?静)?(强制)?更新(日志)?/, "")) {
@@ -132,72 +153,144 @@ export class update extends plugin {
   }
 
   /**
-   * 确认远程上游分支存在，再更新指定仓库。
+   * 读取 Git 命令结果，失败时终止当前仓库的更新。
+   * @param {string} plugin 插件目录名，空字符串表示主程序。
+   * @param {...string} args Git 子命令和参数。
+   * @returns {Promise<string>} 命令的标准输出。
+   */
+  async git(plugin, ...args) {
+    const { error, stdout, stderr, raw } = await this.exec(["git", ...args], plugin, {
+      quiet: true,
+    })
+    if (error) {
+      if (args[0] === "fetch") throw new Error("获取远端代码失败，请检查网络、仓库权限和上游分支")
+      if (args[0] === "merge")
+        throw new Error(`无法安全合并，请先处理本地改动。\n${stderr || stdout || error.message}`)
+      throw new Error(stderr || stdout || error.message)
+    }
+    // 保留文件名开头的空格和状态列的固定宽度。
+    return args.includes("-z") ? String(raw.stdout) : stdout
+  }
+
+  /**
+   * 获取上游分支，按更新模式快进或重置，根据提交和本地修改判断是否需要重启。
    * @param {string} [plugin] 插件目录名，留空时更新主程序。
-   * @returns {Promise<boolean>} 更新命令处理成功时返回 true，跳过或失败时返回 false。
+   * @returns {Promise<void>} 当前仓库处理完成。
    */
   async runUpdate(plugin = "") {
     const { remote, ref } = await this.getRemoteBranch(plugin)
-    let skipReason
     if (!remote || remote === "." || !ref?.startsWith("refs/heads/")) {
-      skipReason = "当前分支未配置远程上游分支"
-    } else {
-      const { error, stdout } = await this.exec(
-        ["git", "ls-remote", "--heads", "--", remote, ref],
-        plugin,
-        { quiet: true },
-      )
-      if (error) skipReason = "无法查询远程分支"
-      else if (!stdout.split(/\r?\n/).some(line => line.endsWith(`\t${ref}`))) {
-        skipReason = `远程分支 ${remote}/${ref.slice("refs/heads/".length)} 不存在`
-      }
-    }
-    if (skipReason) {
-      const msg = `跳过更新 ${this.typeName}：${skipReason}`
+      const msg = `跳过更新 ${this.typeName}：当前分支未配置远程上游分支`
       logger.mark(`${this.e.logFnc} ${msg}`)
       if (!this.quiet) await this.reply(msg)
-      return false
+      return
     }
 
-    let cm = "git pull"
-    let type = "更新"
-    if (!plugin) cm = `git checkout package.json pnpm-workspace.yaml && ${cm}`
-
-    if (this.e.msg.includes("强制")) {
-      type = "强制更新"
-      cm = "git reset --hard @{upstream} && git pull --rebase"
-    }
-    this.oldCommitId = await this.getCommitId(plugin)
-
+    const force = /^#(全部)?(安?静)?强制更新/.test(this.e.msg)
+    const type = force ? "强制更新" : "更新"
     logger.mark(`${this.e.logFnc} 开始${type} ${this.typeName}`)
     if (!this.quiet) await this.reply(`开始${type} ${this.typeName}`)
-    const ret = await this.exec(cm, plugin)
 
-    if (ret.error && !(await this.gitErr(plugin, ret.stdout, ret.error.message))) {
-      logger.mark(`${this.e.logFnc} 更新失败 ${this.typeName}`)
-      return false
+    // 只使用本次成功获取的分支，远端分支删除时不会重置到过期的本地引用。
+    await this.git(plugin, "fetch", "--", remote, ref)
+    const target = await this.git(plugin, "rev-parse", "--verify", "FETCH_HEAD")
+    const before = await this.git(plugin, "rev-parse", "HEAD")
+    let restored = []
+    let ahead = false
+    if (force) {
+      const status = await this.git(plugin, "status", "--porcelain", "-uno", "--no-renames", "-z")
+      restored = status
+        .split("\0")
+        .filter(Boolean)
+        .map(line => line.slice(3))
+      await this.checkUntracked(plugin, target)
+      await this.git(plugin, "reset", "--hard", target)
+    } else if (before !== target) {
+      const counts = await this.git(
+        plugin,
+        "rev-list",
+        "--left-right",
+        "--count",
+        `${before}...${target}`,
+      )
+      const [local, upstream] = counts.split(/\s+/).map(Number)
+      if (local && upstream) throw new Error("本地和远端都有独立提交，请手动合并后再更新")
+      ahead = local > 0
+      if (upstream) {
+        await this.git(
+          plugin,
+          "merge",
+          "--ff-only",
+          "--no-autostash",
+          "--no-overwrite-ignore",
+          target,
+        )
+      }
     }
 
-    const time = await this.getTime(plugin)
-    if (/Already up|已经是最新/.test(ret.stdout)) {
-      if (!this.quiet) await this.reply(`${this.typeName} 已是最新\n最后更新时间：${time}`)
-    } else {
+    const after = await this.git(plugin, "rev-parse", "HEAD")
+    const changed = before !== after
+    if (changed || restored.length) {
       this.isUp = true
-      if (/package\.json/.test(ret.stdout)) this.isPkgUp = true
-      if (!this.quiet) await this.reply(`${this.typeName} 更新成功\n更新时间：${time}`)
-      await this.reply(await this.getLog(plugin))
+      const files = changed
+        ? await this.git(plugin, "diff", "--name-only", "--no-renames", "-z", before, after)
+        : ""
+      if (
+        [...files.split("\0"), ...restored].some(file =>
+          /(^|\/)(package\.json|pnpm-workspace\.yaml)$/.test(file),
+        )
+      )
+        this.isPkgUp = true
     }
-
+    const time = await this.git(plugin, "log", "-1", "--pretty=%cd", "--date=format:%F %T")
+    if (changed) {
+      if (!this.quiet) await this.reply(`${this.typeName} 更新成功\n更新时间：${time}`)
+      await this.reply(await this.getLog(plugin, before, after))
+    } else if (restored.length) {
+      await this.reply(`${this.typeName} 已将本地修改的文件恢复到远端版本`)
+    } else if (!this.quiet) {
+      const status = ahead ? "本地版本领先远端，已保留本地提交" : "已是最新"
+      await this.reply(`${this.typeName} ${status}\n最后更新时间：${time}`)
+    }
     logger.mark(`${this.e.logFnc} 最后更新时间：${time}`)
-    return true
   }
 
-  async getCommitId(...args) {
-    return (await this.exec("git rev-parse --short HEAD", ...args)).stdout
-  }
-
-  async getTime(...args) {
-    return (await this.exec('git log -1 --pretty=%cd --date=format:"%F %T"', ...args)).stdout
+  /**
+   * 检查目标提交新增的路径，防止强制重置覆盖未跟踪文件。
+   * @param {string} plugin 插件目录名，空字符串表示主程序。
+   * @param {string} target 本次获取的目标提交。
+   * @returns {Promise<void>} 路径安全时完成，有冲突时抛出错误。
+   */
+  async checkUntracked(plugin, target) {
+    // 从目标版本看，本地缺失的路径可能被未跟踪文件或目录占用。
+    const paths = await this.git(
+      plugin,
+      "diff",
+      "--name-only",
+      "--no-renames",
+      "--diff-filter=D",
+      "-z",
+      target,
+    )
+    const root = plugin ? `plugins/${plugin}` : "."
+    const directories = new Set()
+    for (const file of paths.split("\0")) {
+      if (!file) continue
+      let path = ""
+      for (const part of file.split("/")) {
+        path = path ? `${path}/${part}` : part
+        if (directories.has(path)) continue
+        try {
+          const stat = await fs.lstat(`${root}/${path}`)
+          if (path === file || !stat.isDirectory())
+            throw new Error(`路径 ${path} 与本地文件冲突，请先备份并移走冲突文件`)
+          directories.add(path)
+        } catch (error) {
+          if (error.code === "ENOENT") break
+          throw error
+        }
+      }
+    }
   }
 
   /**
@@ -206,19 +299,15 @@ export class update extends plugin {
    * @returns {Promise<{remote?: string, ref?: string}>} 上游信息，未配置时对应字段为空。
    */
   async getRemoteBranch(plugin) {
-    const { stdout: branch } = await this.exec("git branch --show-current", plugin, { quiet: true })
+    const branch = await this.git(plugin, "branch", "--show-current")
     if (!branch) return {}
 
-    const { stdout } = await this.exec(
-      [
-        "git",
-        "for-each-ref",
-        "--format=%(upstream:remotename)%09%(upstream:remoteref)",
-        "--",
-        `refs/heads/${branch}`,
-      ],
+    const stdout = await this.git(
       plugin,
-      { quiet: true },
+      "for-each-ref",
+      "--format=%(upstream:remotename)%09%(upstream:remoteref)",
+      "--",
+      `refs/heads/${branch}`,
     )
     const [remote, ref] = stdout.split("\t")
     return { remote, ref }
@@ -226,7 +315,7 @@ export class update extends plugin {
 
   async getRemoteUrl(branch, hide, ...args) {
     if (branch) {
-      const url = (await this.exec(`git config remote.${branch}.url`, ...args)).stdout
+      const url = (await this.exec(["git", "config", `remote.${branch}.url`], ...args)).stdout
       return hide ? url.replace(/\/\/([^@]+)@/, "//") : url
     }
 
@@ -238,48 +327,6 @@ export class update extends plugin {
       urls[branch] = hide ? url.replace(/\/\/([^@]+)@/, "//") : url
     }
     return urls
-  }
-
-  gitErrUrl(error) {
-    return error.match(/'(.+?)'/g)[0].replace(/'(.+?)'/, "$1")
-  }
-
-  async gitErr(plugin, stdout, error) {
-    if (/unable to access|无法访问/.test(error))
-      await this.reply(`远程仓库连接错误：${this.gitErrUrl(error)}`)
-    else if (
-      /not found|未找到|does not (exist|appear)|不存在|Authentication failed|鉴权失败/.test(error)
-    )
-      await this.reply(`远程仓库地址错误：${this.gitErrUrl(error)}`)
-    else if (
-      /be overwritten by merge|被合并操作覆盖/.test(error) ||
-      /Merge conflict|合并冲突/.test(stdout)
-    )
-      await this.reply(`${error}\n${stdout}\n若修改过文件请手动更新，否则发送 #强制更新${plugin}`)
-    else if (/divergent branches|偏离的分支/.test(error)) {
-      const ret = await this.exec("git pull --rebase", plugin)
-      if (!ret.error && /Successfully rebased|成功变基/.test(ret.stdout + ret.stderr)) return true
-      await this.reply(`${error}\n${stdout}\n若修改过文件请手动更新，否则发送 #强制更新${plugin}`)
-    } else await this.reply(`${error}\n${stdout}\n未知错误，可尝试发送 #强制更新${plugin}`)
-  }
-
-  async updateAll() {
-    if (uping) {
-      await this.reply("正在更新，请稍候再试")
-      return false
-    }
-
-    uping = true
-    await this.runUpdate()
-    for (let plugin of await fs.readdir("plugins")) {
-      plugin = await this.getPlugin(plugin)
-      if (plugin === false) continue
-      await this.runUpdate(plugin)
-    }
-
-    if (this.isPkgUp) await this.updatePackage()
-    if (this.isUp) this.restart()
-    uping = false
   }
 
   async updatePackage() {
@@ -294,30 +341,26 @@ export class update extends plugin {
   /**
    * 生成指定仓库的更新日志和上游仓库地址。
    * @param {string} [plugin] 插件目录名，留空时读取主程序仓库。
-   * @returns {Promise<object | void>} 更新日志消息，或没有可展示的提交时的空值。
+   * @param {string} [before] 更新前的提交，省略时展示最近的提交。
+   * @param {string} [after] 更新后的提交。
+   * @returns {Promise<object | string>} 更新日志消息，回退版本时展示提交变化。
    */
-  async getLog(plugin = "") {
-    let cm = await this.exec('git log -100 --pretty="%h||[%cd] %s" --date=format:"%F %T"', plugin)
-    if (cm.error) return this.reply(cm.error.message)
-
-    const logAll = cm.stdout.split("\n")
-    if (!logAll.length) return false
-
-    let log = []
-    for (let str of logAll) {
-      str = str.split("||")
-      if (str[0] === this.oldCommitId) break
-      if (str[1].includes("Merge branch")) continue
-      log.push(str[1])
-    }
-    if (log.length <= 0) return ""
+  async getLog(plugin = "", before, after) {
+    const range = before ? `${before}..${after}` : "HEAD"
+    const output = await this.git(
+      plugin,
+      "log",
+      "-100",
+      "--pretty=[%cd] %s",
+      "--date=format:%F %T",
+      range,
+    )
+    const log = output.split("\n").filter(line => line && !line.includes("Merge branch"))
+    if (!log.length)
+      return before ? `${this.typeName} 版本变更：${before.slice(0, 8)} → ${after.slice(0, 8)}` : ""
 
     const msg = [`${plugin || "TRSS-Yunzai"} 更新日志，共${log.length}条`, log.join("\n\n")]
-    const end = await this.getRemoteUrl(
-      (await this.getRemoteBranch(plugin)).remote,
-      true,
-      plugin,
-    )
+    const end = await this.getRemoteUrl((await this.getRemoteBranch(plugin)).remote, true, plugin)
     if (end) msg.push(end)
 
     return Bot.makeForwardArray(msg)
