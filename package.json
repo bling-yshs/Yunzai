@@ -13,8 +13,7 @@
     "start": "pm2 start config/pm2.yaml",
     "stop": "pm2 stop config/pm2.yaml",
     "restart": "pm2 restart config/pm2.yaml",
-    "log": "pm2 log --raw --lines 100",
-    "lint": "git ls-files '*.js'|xargs prettier --write --list-different"
+    "log": "pm2 log --raw --lines 100"
   },
   "//": "依赖版本已固定。如果变更仅涉及依赖版本升级，请不要升级依赖。",
   "dependencies": {
@@ -46,9 +45,6 @@
     "ulid": "3.0.2",
     "ws": "8.22.0",
     "yaml": "2.9.1"
-  },
-  "devDependencies": {
-    "prettier": "3.9.10"
   },
   "imports": {
     "#miao": "./plugins/miao-plugin/components/index.js",
